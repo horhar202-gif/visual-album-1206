@@ -8,25 +8,66 @@
 <style>
 :root{color-scheme:dark}
 body{margin:0;min-height:100svh;display:grid;place-items:center;background:#171514;color:#f5d3aa;padding:25px;box-sizing:border-box;font:1.1rem/1.4 Georgia,serif;text-align:center}
+main{width:min(100%,420px)}
+form:not([hidden]){display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+input,button{border:1px solid #f5d3aa77;border-radius:6px;background:#211d18;color:#ffe7c8;font:16px/1.2 system-ui,sans-serif;padding:10px 12px}
+input{flex:1;min-width:180px}
+button{cursor:pointer}
 </style>
-<p id="status">Открываю фотокнигу…</p>
+<main>
+<p id="status" aria-live="polite">Открываю фотокнигу…</p>
+<form id="unlock" hidden>
+  <input id="address" type="text" placeholder="Полная ссылка" aria-label="Полная ссылка с ключом" autocomplete="off" spellcheck="false" required>
+  <button type="submit">Открыть</button>
+</form>
+</main>
 <script>
-(async()=>{
-  const status=document.getElementById('status');
-  const key=location.hash.slice(1);
-  if(!/^[a-f0-9]{64}$/.test(key)){status.textContent='Открой фотокнигу по полной ссылке с ключом.';return;}
+const status=document.getElementById('status');
+const form=document.getElementById('unlock');
+const address=document.getElementById('address');
+const keyFormat=/^[a-f0-9]{64}$/;
+let attempt=0;
+function readAddress(value){
+  try{
+    const url=new URL(value.trim());
+    return url.origin===location.origin && url.pathname.replace(/\/$/,'')===location.pathname.replace(/\/$/,'') ? url.hash.slice(1) : '';
+  }catch{return ''}
+}
+async function openAlbum(key){
+  const id=++attempt;
+  if(!keyFormat.test(key)){
+    status.textContent='Вставь полную ссылку на фотокнигу, включая часть после #.';
+    form.hidden=false;
+    return;
+  }
+  status.textContent='Открываю фотокнигу…';
+  form.hidden=true;
   try{
     const response=await fetch('./album.bin');
-    if(!response.ok)throw Error('Album not found');
+    if(!response.ok)throw Error('Album unavailable');
     const token=Uint8Array.from(key.match(/../g),hex=>parseInt(hex,16));
     const packageBytes=new Uint8Array(await response.arrayBuffer());
     const secret=await crypto.subtle.importKey('raw',token,'AES-GCM',false,['decrypt']);
     const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:packageBytes.subarray(0,12)},secret,packageBytes.subarray(12));
+    if(id!==attempt)return;
     const content=new TextDecoder('utf-8',{fatal:true}).decode(plain);
     document.open();
     document.write(content);
     document.close();
-  }catch{status.textContent='Не удалось открыть фотокнигу. Проверь полную ссылку и обнови страницу.';}
-})();
+  }catch{
+    if(id!==attempt)return;
+    status.textContent='Не удалось открыть фотокнигу. Вставь полную ссылку ещё раз.';
+    form.hidden=false;
+  }
+}
+window.addEventListener('hashchange',()=>openAlbum(location.hash.slice(1)));
+form.addEventListener('submit',event=>{
+  event.preventDefault();
+  const key=readAddress(address.value);
+  if(!keyFormat.test(key)){openAlbum('');return}
+  history.replaceState(null,'','#'+key);
+  openAlbum(key);
+});
+openAlbum(location.hash.slice(1));
 </script>
 </html>
