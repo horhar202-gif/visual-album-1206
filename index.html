@@ -7,7 +7,7 @@
 <title>Фотокнига</title>
 <style>
 :root{color-scheme:dark}
-body{margin:0;min-height:100svh;display:grid;place-items:center;background:#171514;color:#f5d3aa;padding:25px;box-sizing:border-box;font:1.1rem/1.4 Georgia,serif;text-align:center}
+body{margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;background:#171514;color:#f5d3aa;padding:25px;box-sizing:border-box;font:1.1rem/1.4 Georgia,serif;text-align:center}
 main{width:min(100%,420px)}
 form:not([hidden]){display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 input,button{border:1px solid #f5d3aa77;border-radius:6px;background:#211d18;color:#ffe7c8;font:16px/1.2 system-ui,sans-serif;padding:10px 12px}
@@ -15,59 +15,92 @@ input{flex:1;min-width:180px}
 button{cursor:pointer}
 </style>
 <main>
-<p id="status" aria-live="polite">Открываю фотокнигу…</p>
+<p id="status" aria-live="polite">Подготавливаю фотокнигу…</p>
+<noscript>Для просмотра фотокниги включи JavaScript в браузере.</noscript>
+<button id="retry" type="button" hidden>Попробовать снова</button>
 <form id="unlock" hidden>
   <input id="address" type="text" placeholder="Полная ссылка" aria-label="Полная ссылка с ключом" autocomplete="off" spellcheck="false" required>
   <button type="submit">Открыть</button>
 </form>
 </main>
 <script>
-const status=document.getElementById('status');
-const form=document.getElementById('unlock');
-const address=document.getElementById('address');
-const keyFormat=/^[a-f0-9]{64}$/;
-let attempt=0;
-function readAddress(value){
-  try{
-    const url=new URL(value.trim());
-    return url.origin===location.origin && url.pathname.replace(/\/$/,'')===location.pathname.replace(/\/$/,'') ? url.hash.slice(1) : '';
-  }catch{return ''}
-}
-async function openAlbum(key){
-  const id=++attempt;
-  if(!keyFormat.test(key)){
-    status.textContent='Вставь полную ссылку на фотокнигу, включая часть после #.';
-    form.hidden=false;
-    return;
+(()=>{
+  const status=document.getElementById('status');
+  const form=document.getElementById('unlock');
+  const address=document.getElementById('address');
+  const retry=document.getElementById('retry');
+  const keyFormat=/^[a-f0-9]{64}$/;
+  let run=0, pending, opened=false;
+
+  function readAddress(value){
+    try{
+      const url=new URL(value.trim());
+      return url.origin===location.origin && url.pathname.replace(/\/$/,'')===location.pathname.replace(/\/$/,'') ? url.hash.slice(1) : '';
+    }catch{return ''}
   }
-  status.textContent='Открываю фотокнигу…';
-  form.hidden=true;
-  try{
-    const response=await fetch('./album.bin');
-    if(!response.ok)throw Error('Album unavailable');
-    const token=Uint8Array.from(key.match(/../g),hex=>parseInt(hex,16));
-    const packageBytes=new Uint8Array(await response.arrayBuffer());
-    const secret=await crypto.subtle.importKey('raw',token,'AES-GCM',false,['decrypt']);
-    const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:packageBytes.subarray(0,12)},secret,packageBytes.subarray(12));
-    if(id!==attempt)return;
-    const content=new TextDecoder('utf-8',{fatal:true}).decode(plain);
-    document.open();
-    document.write(content);
-    document.close();
-  }catch{
-    if(id!==attempt)return;
-    status.textContent='Не удалось открыть фотокнигу. Вставь полную ссылку ещё раз.';
-    form.hidden=false;
+  function mountAlbum(content){
+    const parsed=new DOMParser().parseFromString(content,'text/html');
+    const source=parsed.querySelector('body > script');
+    const layout=parsed.getElementById('stage');
+    if(!source || !layout)throw Error('Album layout is missing');
+    const runtime=document.createElement('script');
+    runtime.textContent=source.textContent;
+    source.remove();
+    const policies=[...document.head.querySelectorAll('meta[name="robots"],meta[name="referrer"]')];
+    document.head.replaceChildren(...parsed.head.childNodes,...policies);
+    document.body.replaceChildren(...parsed.body.childNodes);
+    opened=true;
+    document.body.append(runtime);
   }
-}
-window.addEventListener('hashchange',()=>openAlbum(location.hash.slice(1)));
-form.addEventListener('submit',event=>{
-  event.preventDefault();
-  const key=readAddress(address.value);
-  if(!keyFormat.test(key)){openAlbum('');return}
-  history.replaceState(null,'','#'+key);
-  openAlbum(key);
-});
-openAlbum(location.hash.slice(1));
+  async function openAlbum(key, reload=false){
+    if(opened)return;
+    const id=++run;
+    if(pending)pending.abort();
+    retry.hidden=true;
+    if(!keyFormat.test(key)){
+      status.textContent='Вставь полную ссылку на фотокнигу, включая часть после #.';
+      form.hidden=false;
+      return;
+    }
+    status.textContent='Загружаю фотографии…';
+    form.hidden=true;
+    const controller=new AbortController();
+    pending=controller;
+    const timer=setTimeout(()=>{
+      if(id!==run||opened)return;
+      ++run;
+      controller.abort();
+      status.textContent='Загрузка заняла слишком много времени.';
+      retry.hidden=false;
+    },24000);
+    try{
+      const response=await fetch('./album.bin',{signal:controller.signal,cache:reload?'reload':'default'});
+      if(!response.ok)throw Error('Album unavailable');
+      const packageBytes=new Uint8Array(await response.arrayBuffer());
+      if(id!==run)return;
+      status.textContent='Открываю фотокнигу…';
+      const token=Uint8Array.from(key.match(/../g),hex=>parseInt(hex,16));
+      const secret=await crypto.subtle.importKey('raw',token,'AES-GCM',false,['decrypt']);
+      const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:packageBytes.subarray(0,12)},secret,packageBytes.subarray(12));
+      if(id!==run)return;
+      mountAlbum(new TextDecoder('utf-8',{fatal:true}).decode(plain));
+    }catch{
+      if(id!==run)return;
+      status.textContent='Не удалось открыть фотокнигу. Попробуй ещё раз или вставь полную ссылку.';
+      retry.hidden=false;
+      form.hidden=false;
+    }finally{clearTimeout(timer)}
+  }
+  window.addEventListener('hashchange',()=>openAlbum(location.hash.slice(1)));
+  retry.addEventListener('click',()=>openAlbum(location.hash.slice(1),true));
+  form.addEventListener('submit',event=>{
+    event.preventDefault();
+    const key=readAddress(address.value);
+    if(!keyFormat.test(key)){openAlbum('');return}
+    history.replaceState(null,'','#'+key);
+    openAlbum(key);
+  });
+  openAlbum(location.hash.slice(1));
+})();
 </script>
 </html>
